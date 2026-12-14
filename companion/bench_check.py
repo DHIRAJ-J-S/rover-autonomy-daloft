@@ -65,6 +65,8 @@ def probe_camera_signs(settings: dict, seconds: float = 8.0) -> bool:
         hfov_deg=float(settings.get("hfov_deg", 81.0)),
         calibration=settings.get("camera_calibration"),
         yolo_model_path=settings.get("yolo_model_path") or None,
+        tag_nthreads=int(settings.get("tag_nthreads", 4)),
+        tag_quad_decimate=float(settings.get("tag_quad_decimate", 1.0)),
     )
     pitch = float(settings.get("default_gimbal_pitch_deg", -45.0))
     print(f"\n[CAMERA SIGN CHECK] Hold AprilTag ID {settings['tag_id']} in view for {seconds:.0f}s.")

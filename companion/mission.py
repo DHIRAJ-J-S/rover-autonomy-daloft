@@ -972,12 +972,20 @@ class Mission:
             if self.qr_body_frd is not None:
                 x, y, z = self.qr_body_frd
                 dist = max(0.1, math.sqrt(x * x + y * y + z * z))
-                return {
+                payload = {
                     "x": float(x), "y": float(y), "z": float(z),
                     "angle_x": math.atan2(y, max(0.1, abs(z))),
                     "angle_y": math.atan2(x, max(0.1, abs(z))),
                     "distance": dist,
                 }
+                if self._fresh(self.position_ts, 1.0) and self._fresh(self.attitude_ts, 1.0):
+                    yr = math.radians(self.yaw_deg or 0.0)
+                    cy, sy = math.cos(yr), math.sin(yr)
+                    uav_d = -(self.altitude_m or 0.0)
+                    payload["ned_x"] = round(self.pos_n_m + float(x) * cy - float(y) * sy, 3)
+                    payload["ned_y"] = round(self.pos_e_m + float(x) * sy + float(y) * cy, 3)
+                    payload["ned_z"] = round(uav_d + float(z), 3)
+                return payload
             return None
 
     def fresh_setpoint(self):

@@ -145,12 +145,42 @@ def _send_velocity_setpoint(mav, target_system, vx, vy, vz, yaw_rate):
     )
 
 
-def _send_landing_target(mav, lt: dict):
-    """Send MAVLink LANDING_TARGET (#149) in MAV_FRAME_BODY_FRD (12) for precision landing."""
+def _send_landing_target(mav, lt: dict, stack: str = "px4"):
+    """Send MAVLink LANDING_TARGET (#149): LOCAL_NED (1) or IRLOCK angle for PX4, BODY_FRD (12) for ArduPilot."""
+    if stack == "px4":
+        if "ned_x" in lt and "ned_y" in lt and "ned_z" in lt:
+            mav.landing_target_send(
+                0,                      # time_usec
+                0,                      # target_num
+                1,                      # MAV_FRAME_LOCAL_NED (required by PX4 landing_target_pose)
+                float(lt["angle_x"]),
+                float(lt["angle_y"]),
+                float(lt["distance"]),
+                0.0, 0.0,
+                float(lt["ned_x"]),
+                float(lt["ned_y"]),
+                float(lt["ned_z"]),
+                [1.0, 0.0, 0.0, 0.0],
+                2,                      # LANDING_TARGET_TYPE_VISION_FIDUCIAL
+                1,                      # position_valid
+            )
+            return
+        # Angle-only fallback (IRLOCK) avoids PX4 unsupported-frame error when local NED pose is absent
+        mav.landing_target_send(
+            0, 0, 12,
+            float(lt["angle_x"]),
+            float(lt["angle_y"]),
+            float(lt["distance"]),
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            [1.0, 0.0, 0.0, 0.0],
+            2,
+            0,
+        )
+        return
     mav.landing_target_send(
         0,                      # time_usec
         0,                      # target_num
-        12,                     # MAV_FRAME_BODY_FRD
+        12,                     # MAV_FRAME_BODY_FRD (ArduPilot PLND)
         float(lt["angle_x"]),
         float(lt["angle_y"]),
         float(lt["distance"]),
@@ -162,6 +192,105 @@ def _send_landing_target(mav, lt: dict):
         2,                      # LANDING_TARGET_TYPE_VISION_FIDUCIAL
         1,                      # position_valid
     )
+
+
+def _handle_fc_message(mission, msg, settings, mode_decoder, link_mav=None, allow_tx=False, streams_requested=False) -> bool:
+    """Decode inbound FC MAVLink telemetry cleanly in both passive observe and active flight modes."""
+    mtype = msg.get_type()
+    src_sys = msg.get_srcSystem()
+    if mtype == "HEARTBEAT":
+        observation = decode_heartbeat(msg, settings["system_id"], mode_decoder)
+        if observation is not None:
+            mission.telemetry(*observation, system_status=int(getattr(msg, "system_status", 4)))
+            if allow_tx and not streams_requested and link_mav is not None:
+                _request_telemetry_streams(link_mav, settings["system_id"], observation[0])
+                return True
+        return streams_requested
+    if src_sys != settings["system_id"]:
+        return streams_requested
+
+    if mtype == "SYS_STATUS":
+        enabled = int(getattr(msg, "onboard_control_sensors_enabled", 0))
+        health = int(getattr(msg, "onboard_control_sensors_health", 0))
+        req_mask = enabled & CRITICAL_SENSOR_MASK
+        sensors_ok = (health & req_mask) == req_mask if req_mask else True
+        rc_ok = bool((enabled & RC_RECEIVER_SENSOR_BIT) and (health & RC_RECEIVER_SENSOR_BIT))
+        mission.update_sys_status(
+            battery_mv=getattr(msg, "voltage_battery", None),
+            battery_pct=getattr(msg, "battery_remaining", None),
+            sensors_healthy=sensors_ok,
+            rc_healthy=rc_ok,
+        )
+    elif mtype == "GPS_RAW_INT":
+        mission.update_gps(
+            fix_type=getattr(msg, "fix_type", 0),
+            satellites=getattr(msg, "satellites_visible", 0),
+            eph=getattr(msg, "eph", None),
+        )
+    elif mtype == "LOCAL_POSITION_NED":
+        t_boot_ms = getattr(msg, "time_boot_ms", None)
+        mission.update_position(
+            alt_m=-float(msg.z),
+            vx=float(msg.vx),
+            vy=float(msg.vy),
+            vz=float(msg.vz),
+            x_n=float(msg.x),
+            y_e=float(msg.y),
+            fc_time_s=(float(t_boot_ms) * 1e-3 if t_boot_ms is not None else None),
+        )
+    elif mtype == "DISTANCE_SENSOR":
+        curr_cm = int(getattr(msg, "current_distance", 0))
+        min_cm = int(getattr(msg, "min_distance", 0))
+        max_cm = int(getattr(msg, "max_distance", 10000))
+        if min_cm <= curr_cm <= max_cm and curr_cm > 0:
+            mission.update_rangefinder(curr_cm / 100.0)
+    elif mtype == "OBSTACLE_DISTANCE":
+        min_cm = int(getattr(msg, "min_distance", 20))
+        max_cm = int(getattr(msg, "max_distance", 12000))
+        dists = getattr(msg, "distances", ()) or ()
+        valid = [int(d) for d in dists if min_cm <= int(d) <= max_cm and int(d) < 65535]
+        if valid:
+            mission.update_obstacle_distance(min(valid) / 100.0)
+    elif mtype == "ATTITUDE":
+        mission.update_attitude(
+            roll_deg=math.degrees(float(msg.roll)),
+            pitch_deg=math.degrees(float(msg.pitch)),
+            yaw_deg=math.degrees(float(msg.yaw)),
+        )
+    elif mtype == "RC_CHANNELS":
+        mission.update_rc(
+            rssi=getattr(msg, "rssi", 255),
+            chancount=getattr(msg, "chancount", 0),
+        )
+    elif mtype == "EXTENDED_SYS_STATE":
+        mission.update_landed_state(int(getattr(msg, "landed_state", 0)))
+    elif mtype == "EKF_STATUS_REPORT":
+        flags = int(getattr(msg, "flags", 0))
+        pos_var = max(
+            float(getattr(msg, "pos_horiz_variance", 0.0)),
+            float(getattr(msg, "velocity_variance", 0.0)),
+        )
+        horiz_ok = bool(flags & 0x02) and bool(flags & (0x04 | 0x08))
+        mission.update_ekf_status(horiz_ok, pos_var)
+    elif mtype == "ESTIMATOR_STATUS":
+        flags = int(getattr(msg, "flags", 0))
+        acc = float(getattr(msg, "pos_horiz_accuracy", 0.0))
+        horiz_ok = bool(flags & 0x02) and bool(flags & (0x04 | 0x08))
+        mission.update_ekf_status(horiz_ok, acc)
+    elif mtype == "OPTICAL_FLOW":
+        mission.update_optical_flow(int(getattr(msg, "quality", 0)))
+    elif mtype == "STATUSTEXT":
+        raw_txt = getattr(msg, "text", "")
+        if isinstance(raw_txt, bytes):
+            raw_txt = raw_txt.decode("utf-8", errors="replace")
+        mission.record_statustext(int(getattr(msg, "severity", 6)), raw_txt)
+    elif mtype == "COMMAND_ACK":
+        res_code = int(getattr(msg, "result", 4))
+        mission.record_command_ack(
+            int(getattr(msg, "command", 0)),
+            MAV_RESULT_NAMES.get(res_code, f"CODE_{res_code}"),
+        )
+    return streams_requested
 
 
 def telemetry_loop(mission, settings, stop, ext_nav_bridge=None):
@@ -188,12 +317,11 @@ def telemetry_loop(mission, settings, stop, ext_nav_bridge=None):
 
             while not stop.is_set():
                 if not flight_mode_active:
-                    msg = link.recv_match(type="HEARTBEAT", blocking=True, timeout=0.5)
-                    if msg is None:
-                        continue
-                    observation = decode_heartbeat(msg, settings["system_id"], mavutil.mode_string_v10)
-                    if observation is not None:
-                        mission.telemetry(*observation, system_status=int(getattr(msg, "system_status", 4)))
+                    # Strictly read-only in observe mode: zero bytes transmitted to FC
+                    msg = link.recv_match(blocking=True, timeout=0.5)
+                    while msg is not None and not stop.is_set():
+                        _handle_fc_message(mission, msg, settings, mavutil.mode_string_v10)
+                        msg = link.recv_match(blocking=False)
                     continue
 
                 now = monotonic()
@@ -230,105 +358,16 @@ def telemetry_loop(mission, settings, stop, ext_nav_bridge=None):
                         _send_velocity_setpoint(link.mav, settings["system_id"], *sp)
                     lt = mission.fresh_landing_target()
                     if lt is not None:
-                        _send_landing_target(link.mav, lt)
+                        _send_landing_target(link.mav, lt, mission.stack)
                         mission.mark_landing_target_sent()
                     next_sp = now + 0.05  # 20 Hz offboard stream rate
 
                 msg = link.recv_match(blocking=True, timeout=0.05)
                 while msg is not None and not stop.is_set():
-                    mtype = msg.get_type()
-                    src_sys = msg.get_srcSystem()
-                    if mtype == "HEARTBEAT":
-                        observation = decode_heartbeat(msg, settings["system_id"], mavutil.mode_string_v10)
-                        if observation is not None:
-                            mission.telemetry(*observation, system_status=int(getattr(msg, "system_status", 4)))
-                            if not streams_requested:
-                                _request_telemetry_streams(link.mav, settings["system_id"], observation[0])
-                                streams_requested = True
-                    elif src_sys == settings["system_id"]:
-                        if mtype == "SYS_STATUS":
-                            enabled = int(getattr(msg, "onboard_control_sensors_enabled", 0))
-                            health = int(getattr(msg, "onboard_control_sensors_health", 0))
-                            req_mask = enabled & CRITICAL_SENSOR_MASK
-                            sensors_ok = (health & req_mask) == req_mask if req_mask else True
-                            rc_ok = bool((enabled & RC_RECEIVER_SENSOR_BIT) and (health & RC_RECEIVER_SENSOR_BIT))
-                            mission.update_sys_status(
-                                battery_mv=getattr(msg, "voltage_battery", None),
-                                battery_pct=getattr(msg, "battery_remaining", None),
-                                sensors_healthy=sensors_ok,
-                                rc_healthy=rc_ok,
-                            )
-                        elif mtype == "GPS_RAW_INT":
-                            mission.update_gps(
-                                fix_type=getattr(msg, "fix_type", 0),
-                                satellites=getattr(msg, "satellites_visible", 0),
-                                eph=getattr(msg, "eph", None),
-                            )
-                        elif mtype == "LOCAL_POSITION_NED":
-                            t_boot_ms = getattr(msg, "time_boot_ms", None)
-                            mission.update_position(
-                                alt_m=-float(msg.z),
-                                vx=float(msg.vx),
-                                vy=float(msg.vy),
-                                vz=float(msg.vz),
-                                x_n=float(msg.x),
-                                y_e=float(msg.y),
-                                fc_time_s=(float(t_boot_ms) * 1e-3 if t_boot_ms is not None else None),
-                            )
-                        elif mtype == "DISTANCE_SENSOR":
-                            curr_cm = int(getattr(msg, "current_distance", 0))
-                            min_cm = int(getattr(msg, "min_distance", 0))
-                            max_cm = int(getattr(msg, "max_distance", 10000))
-                            if min_cm <= curr_cm <= max_cm and curr_cm > 0:
-                                mission.update_rangefinder(curr_cm / 100.0)
-                        elif mtype == "OBSTACLE_DISTANCE":
-                            min_cm = int(getattr(msg, "min_distance", 20))
-                            max_cm = int(getattr(msg, "max_distance", 12000))
-                            dists = getattr(msg, "distances", ()) or ()
-                            valid = [int(d) for d in dists if min_cm <= int(d) <= max_cm and int(d) < 65535]
-                            if valid:
-                                mission.update_obstacle_distance(min(valid) / 100.0)
-                        elif mtype == "ATTITUDE":
-                            mission.update_attitude(
-                                roll_deg=math.degrees(float(msg.roll)),
-                                pitch_deg=math.degrees(float(msg.pitch)),
-                                yaw_deg=math.degrees(float(msg.yaw)),
-                            )
-                        elif mtype == "RC_CHANNELS":
-                            mission.update_rc(
-                                rssi=getattr(msg, "rssi", 255),
-                                chancount=getattr(msg, "chancount", 0),
-                            )
-                        elif mtype == "EXTENDED_SYS_STATE":
-                            mission.update_landed_state(int(getattr(msg, "landed_state", 0)))
-                        elif mtype == "EKF_STATUS_REPORT":
-                            flags = int(getattr(msg, "flags", 0))
-                            pos_var = max(
-                                float(getattr(msg, "pos_horiz_variance", 0.0)),
-                                float(getattr(msg, "velocity_variance", 0.0)),
-                            )
-                            # ArduPilot EKF flags: bit 1 (horiz vel) & bit 2/3 (horiz pos rel/abs)
-                            horiz_ok = bool(flags & 0x02) and bool(flags & (0x04 | 0x08))
-                            mission.update_ekf_status(horiz_ok, pos_var)
-                        elif mtype == "ESTIMATOR_STATUS":
-                            flags = int(getattr(msg, "flags", 0))
-                            acc = float(getattr(msg, "pos_horiz_accuracy", 0.0))
-                            # PX4 estimator flags: bit 1 (vel_horiz) & bit 2/3 (pos_horiz_rel/abs)
-                            horiz_ok = bool(flags & 0x02) and bool(flags & (0x04 | 0x08))
-                            mission.update_ekf_status(horiz_ok, acc)
-                        elif mtype == "OPTICAL_FLOW":
-                            mission.update_optical_flow(int(getattr(msg, "quality", 0)))
-                        elif mtype == "STATUSTEXT":
-                            raw_txt = getattr(msg, "text", "")
-                            if isinstance(raw_txt, bytes):
-                                raw_txt = raw_txt.decode("utf-8", errors="replace")
-                            mission.record_statustext(int(getattr(msg, "severity", 6)), raw_txt)
-                        elif mtype == "COMMAND_ACK":
-                            res_code = int(getattr(msg, "result", 4))
-                            mission.record_command_ack(
-                                int(getattr(msg, "command", 0)),
-                                MAV_RESULT_NAMES.get(res_code, f"CODE_{res_code}"),
-                            )
+                    streams_requested = _handle_fc_message(
+                        mission, msg, settings, mavutil.mode_string_v10,
+                        link_mav=link.mav, allow_tx=True, streams_requested=streams_requested,
+                    )
                     msg = link.recv_match(blocking=False)
 
         except (OSError, ValueError, TypeError) as err:
@@ -564,6 +603,8 @@ def camera_loop(mission, settings, stop):
         hfov_deg=float(settings.get("hfov_deg", 81.0)),
         calibration=settings.get("camera_calibration"),
         yolo_model_path=settings.get("yolo_model_path") or None,
+        tag_nthreads=int(settings.get("tag_nthreads", 4)),
+        tag_quad_decimate=float(settings.get("tag_quad_decimate", 1.0)),
     )
 
     while not stop.is_set():
