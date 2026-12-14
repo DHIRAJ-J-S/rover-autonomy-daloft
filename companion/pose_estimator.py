@@ -17,6 +17,8 @@ class MarkerPoseEstimator:
         calibration: Optional[dict] = None,
         yolo_model_path: Optional[str] = None,
         min_decision_margin: float = 18.0,
+        tag_nthreads: int = 4,
+        tag_quad_decimate: float = 1.0,
     ):
         self.tag_edge_m = float(tag_edge_m)
         self.qr_edge_m = float(qr_edge_m)
@@ -24,6 +26,8 @@ class MarkerPoseEstimator:
         self.inner_tag_edge_m = float(inner_tag_edge_m) if inner_tag_edge_m else None
         self.hfov_deg = float(hfov_deg)
         self.min_decision_margin = float(min_decision_margin)
+        self.tag_nthreads = max(1, int(tag_nthreads))
+        self.tag_quad_decimate = max(1.0, float(tag_quad_decimate))
         self.calibration = calibration or {}
         self.calibrated = bool(
             isinstance(self.calibration.get("camera_matrix"), list)
@@ -37,8 +41,8 @@ class MarkerPoseEstimator:
             from pupil_apriltags import Detector
             self.pupil_detector = Detector(
                 families="tag36h11",
-                nthreads=4,
-                quad_decimate=1.0,
+                nthreads=self.tag_nthreads,
+                quad_decimate=self.tag_quad_decimate,
                 quad_sigma=0.4,
                 refine_edges=True,
                 decode_sharpening=0.25,

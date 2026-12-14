@@ -149,6 +149,9 @@ def live_settings(path):
     settings = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(settings, dict):
         raise ValueError("Config must be a JSON object")
+    env_tel = (os.environ.get("DALOFT_TELEMETRY") or "").strip()
+    if env_tel:
+        settings["telemetry"] = env_tel
     endpoint = settings.get("telemetry")
     if not isinstance(endpoint, str) or not re.fullmatch(
         r"(?:(?:udpin|udpout|tcp):[\w.-]+:[0-9]+|/dev/[\w./-]+|COM[1-9][0-9]*)", endpoint
