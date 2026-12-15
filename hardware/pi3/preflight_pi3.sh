@@ -78,7 +78,7 @@ det_params = cv2.aruco.DetectorParameters()
 det_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
 aruco_det = cv2.aruco.ArucoDetector(dictionary, det_params)
 qr_det = cv2.QRCodeDetector()
-est = MarkerPoseEstimator(tag_edge_m=0.50, qr_edge_m=0.60)
+est = MarkerPoseEstimator(tag_edge_m=0.50, qr_edge_m=0.60, tag_nthreads=2, tag_quad_decimate=2.0)
 tag_raw = cv2.resize(cv2.aruco.generateImageMarker(dictionary, 0, 8), (120, 120), interpolation=cv2.INTER_NEAREST)
 
 for (w, h) in ((640, 360), (1280, 720)):
