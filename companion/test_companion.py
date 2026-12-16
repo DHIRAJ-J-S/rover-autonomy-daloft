@@ -97,6 +97,7 @@ class GeometryTests(unittest.TestCase):
         from pathlib import Path
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
+        import os
         from server import geometry, GEOMETRY_FIELDS
 
         with TemporaryDirectory() as directory:
@@ -605,6 +606,8 @@ class TakeoverTests(unittest.TestCase):
         # 3. LANDING_TARGET (#149) payload generation during align/descend
         m = Mission("live", "px4", clock=lambda: self.now, control_mode="flight", allow_auto_landing=True)
         m.telemetry("px4", True, "POSCTL")
+        m.update_position(alt_m=5.0, x_n=10.0, y_e=2.0)
+        m.update_attitude(0.0, 0.0, 0.0)
         m.vision(False, False, fps=30.0)
         self.assertTrue(m.action("engage")[0])
         m.telemetry("px4", True, "OFFBOARD")
@@ -613,7 +616,23 @@ class TakeoverTests(unittest.TestCase):
         lt = m.fresh_landing_target()
         self.assertIsNotNone(lt)
         self.assertAlmostEqual(lt["x"], 0.2)
+        self.assertAlmostEqual(lt["ned_x"], 10.2)
+        self.assertAlmostEqual(lt["ned_y"], 2.1)
+        self.assertAlmostEqual(lt["ned_z"], -1.5)
         self.assertGreater(lt["distance"], 3.0)
+
+        from inputs import _send_landing_target
+        sent = []
+        class _FakeMav:
+            def landing_target_send(self, *a):
+                sent.append(a)
+        _send_landing_target(_FakeMav(), lt, "px4")
+        _send_landing_target(_FakeMav(), lt, "ardupilot")
+        self.assertEqual(sent[0][2], 1)   # PX4 uses MAV_FRAME_LOCAL_NED
+        self.assertEqual(sent[0][13], 1)  # position_valid = 1
+        self.assertAlmostEqual(sent[0][8], 10.2)
+        self.assertEqual(sent[1][2], 12)  # ArduPilot uses MAV_FRAME_BODY_FRD
+        self.assertAlmostEqual(sent[1][8], 0.2)
 
     def test_pid_slew_cone_obstacle_rangefinder_blackbox_and_bridges(self):
         from tempfile import TemporaryDirectory
@@ -721,6 +740,7 @@ class TakeoverTests(unittest.TestCase):
         from pathlib import Path
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
+        import os
         from inputs import parse_csi_source, rotate_frame_if_needed
         from server import live_settings
         from siyi_gimbal import FixedMountGimbal, SiyiGimbalClient, make_gimbal_client
@@ -773,6 +793,13 @@ class TakeoverTests(unittest.TestCase):
             with patch("importlib.util.find_spec", return_value=object()):
                 loaded = live_settings(cfg_path)
             self.assertEqual(loaded["camera"], "csi:0")
+            with patch("importlib.util.find_spec", return_value=object()), patch.dict(os.environ, {"DALOFT_TELEMETRY": "/dev/ttyACM0"}):
+                overridden = live_settings(cfg_path)
+            self.assertEqual(overridden["telemetry"], "/dev/ttyACM0")
+
+        from pose_estimator import MarkerPoseEstimator
+        est_pi3 = MarkerPoseEstimator(tag_edge_m=0.5, qr_edge_m=0.6, tag_nthreads=2, tag_quad_decimate=1.5)
+        self.assertEqual((est_pi3.tag_nthreads, est_pi3.tag_quad_decimate), (2, 1.5))
 
 
 if __name__ == "__main__":
