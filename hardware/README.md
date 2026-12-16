@@ -47,5 +47,6 @@ bash hardware/pi3/start_pi3.sh observe px4 8080 imx219
 ---
 
 ## Quick Directory Guide
-- **[`hardware/pi5/`](pi5/README.md)** — Full-performance configs, setup script, preflight check, launcher, and `systemd` service for **Raspberry Pi 5**.
-- **[`hardware/pi3/`](pi3/README.md)** — Lightweight configs, Bluetooth-disabled UART setup, 640×360 RTSP downscale sidecar, thermal/RAM preflight check, launcher, and `systemd` service for **Raspberry Pi 3B / 3B+**.
+- **[`hardware/kite_h7/`](kite_h7/README.md)** — **KITE H7 (`STM32H753`) + PX4** wiring map (TELEM2 UART vs `/dev/ttyACM0` USB, dual-BEC isolation, DroneCAN sensors) and live read-only [`audit_px4_params.py`](kite_h7/audit_px4_params.py) verifier.
+- **[`hardware/pi5/`](pi5/README.md)** — Full-performance configs (`tag_nthreads=4, quad_decimate=1.0`), setup script, preflight check, launcher, and `systemd` service for **Raspberry Pi 5**.
+- **[`hardware/pi3/`](pi3/README.md)** — Lightweight configs (`tag_nthreads=2, quad_decimate=2.0`), Bluetooth-disabled UART setup, 640×360 RTSP downscale sidecar, thermal/RAM preflight check, launcher, and `systemd` service for **Raspberry Pi 3B / 3B+**.
