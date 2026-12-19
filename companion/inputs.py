@@ -4,12 +4,25 @@ import logging
 import math
 import os
 os.environ.setdefault("MAVLINK20", "1")
+from collections import deque
 from threading import Lock, Thread
 from time import monotonic
 
 from navigation import send_mavlink_odometry
 from pose_estimator import MarkerPoseEstimator
 from siyi_gimbal import SiyiGimbalClient, make_gimbal_client
+
+
+def pitch_at(history, t, default):
+    """Gimbal pitch interpolated at time t from (time, pitch) readings; video lags the gimbal angle readout."""
+    if not history:
+        return default
+    if t <= history[0][0]:
+        return history[0][1]
+    for (t0, p0), (t1, p1) in zip(history, list(history)[1:]):
+        if t0 <= t <= t1:
+            return p0 + (p1 - p0) * ((t - t0) / (t1 - t0) if t1 > t0 else 0.0)
+    return history[-1][1]
 
 LOG = logging.getLogger(__name__)
 AUTOPILOTS = {3: "ardupilot", 12: "px4"}
@@ -653,6 +666,8 @@ def camera_loop(mission, settings, stop):
             fps_ema = 0.0
             gimbal_pitch = float(settings.get("default_gimbal_pitch_deg", -45.0))
             gimbal_ok = False  # pose needs a measured gimbal pitch; never trust the assumed default
+            pitch_hist = deque(maxlen=40)
+            last_rx_seen = None
 
             while not stop.is_set() and capture.isOpened():
                 ok, frame, seq, capture_ts = grabber.read_latest(last_seq)
@@ -684,8 +699,12 @@ def camera_loop(mission, settings, stop):
                     g_ok, g_pitch, _, _ = gimbal.poll_and_command(timeout_s=0.02)
                     gimbal_pitch = g_pitch
                     gimbal_ok = bool(g_ok)
+                    rx_ts = getattr(gimbal, "last_rx_ts", None)  # None for fixed mounts: pitch never changes
+                    if g_ok and (rx_ts is None or rx_ts != last_rx_seen):  # only real replies, not stale pitch after a miss
+                        pitch_hist.append((now, g_pitch))
+                        last_rx_seen = rx_ts
                     mission.update_gimbal(g_ok, g_pitch, zoom_level=gimbal.zoom_level)
-                    next_gimbal = now + 0.2
+                    next_gimbal = now + 0.1
 
                 digest = hashlib.blake2b(frame[::16, ::16].tobytes(), digest_size=8).digest()
                 if digest != last_digest:
@@ -697,7 +716,7 @@ def camera_loop(mission, settings, stop):
                 est = pose_est.detect_and_estimate(
                     frame, tag_detector, qr_decoder,
                     settings["tag_id"], settings["qr_payload"],
-                    gimbal_pitch_deg=gimbal_pitch,
+                    gimbal_pitch_deg=pitch_at(pitch_hist, capture_ts - cam_latency_s, gimbal_pitch),
                     zoom_level=gimbal.zoom_level,
                     allow_standalone_qr=allow_qr,
                 )

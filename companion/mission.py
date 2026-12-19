@@ -134,6 +134,8 @@ class Mission:
         self.gimbal_zoom = 1.0
         self.last_gimbal_move_ts = None
         self.requested_gimbal_pitch_deg = None
+        self._pitch_req_ts = -1e9
+        self.last_rover_ned = None  # (clock time, north, east) of the last rover/QR fix
         self.requested_gimbal_zoom = None
         self.pose_calibrated = False
 
@@ -155,7 +157,7 @@ class Mission:
         self.qr_body_frd = None
         self.rover_vel_frd = (0.0, 0.0, 0.0)
         self.qr_vel_frd = (0.0, 0.0, 0.0)
-        self.uav_pose_hist = deque(maxlen=60)
+        self.uav_pose_hist = deque(maxlen=120)
         self.rover_ned_hist = deque(maxlen=45)
         self.rover_vel_ned = (0.0, 0.0)
         self.fc_time_s = None
@@ -185,6 +187,48 @@ class Mission:
         self.mode_request_dispatched = False
         self.last_mode_dispatch_ts = None
         self.guidance_epoch = 0
+
+    def _request_pitch(self, pitch, min_interval=2.5):
+        """Rate-limited gimbal pitch request: poses taken while the gimbal slews are unreliable."""
+        now = self.clock()
+        if now - self._pitch_req_ts >= min_interval:
+            self.requested_gimbal_pitch_deg = pitch
+            self._pitch_req_ts = now
+
+    def _sweep_gimbal_for_lost_tag(self):
+        """Tag left the view mid-mission: cycle nadir / oblique / wide so it can be seen again."""
+        self._request_pitch((-90.0, -60.0, -45.0)[int(self.clock() / 1.5) % 3], min_interval=1.5)
+
+    def _project_to_now(self, body_frd, capture_ts):
+        """Re-express a body-frame fix taken at capture_ts in the body frame of the drone's current pose.
+
+        Video is old by the time it is processed; without this the drone keeps flying at a target it has
+        already reached. Needs a fresh position source; otherwise the fix is returned unchanged.
+        """
+        if body_frd is None or capture_ts is None or not self.uav_pose_hist or not self._fresh(self.position_ts, 2.0):
+            return body_frd, False
+        t_cap, un, ue, uyaw = min(self.uav_pose_hist, key=lambda q: abs(q[0] - capture_ts))
+        if abs(t_cap - capture_ts) > 0.3 or self.clock() - capture_ts > 3.0:
+            return body_frd, False
+        yc, yn = math.radians(uyaw), math.radians(self.yaw_deg or 0.0)
+        tn = un + body_frd[0] * math.cos(yc) - body_frd[1] * math.sin(yc)
+        te = ue + body_frd[0] * math.sin(yc) + body_frd[1] * math.cos(yc)
+        dn, de = tn - self.pos_n_m, te - self.pos_e_m
+        return (dn * math.cos(yn) + de * math.sin(yn), -dn * math.sin(yn) + de * math.cos(yn), body_frd[2]), True
+
+    def _recover_toward_last_rover(self):
+        """Tag lost mid-mission: creep back toward where the rover was last seen (a pitch-only gimbal cannot look behind)."""
+        last = self.last_rover_ned
+        if last is None or not self._fresh(self.position_ts, 2.0) or self.clock() - last[0] > 15.0:
+            return 0.0, 0.0
+        dn, de = last[1] - self.pos_n_m, last[2] - self.pos_e_m
+        if math.hypot(dn, de) < 1.0:
+            return 0.0, 0.0
+        yr = math.radians(self.yaw_deg or 0.0)
+        bf = dn * math.cos(yr) + de * math.sin(yr)
+        br = -dn * math.sin(yr) + de * math.cos(yr)
+        lim = min(0.8, self.max_follow_speed_mps)
+        return round(max(-lim, min(lim, 0.5 * bf)), 3), round(max(-lim, min(lim, 0.5 * br)), 3)
 
     def _fallback_mode(self):
         # POSCTL/LOITER are refused by the FC without a horizontal position source, so use
@@ -462,12 +506,15 @@ class Mission:
             if detector_backend:
                 self.detector_backend = str(detector_backend)
             self.camera_error = "Camera stream frozen (repeated identical frames)" if frozen else None
+            raw_tag_frd, raw_qr_frd = tag_body_frd, qr_body_frd  # capture-time fixes (before projection to the current pose)
             if not frozen:
                 self.camera = now
                 self.guidance_epoch += 1
                 pnow = self._phys_now()
                 pcapture = (pnow - max(0.0, now - float(capture_ts)) * self.sim_time_scale) if capture_ts is not None else pnow
-                tracked = self.tag_tracker.update(tag_body_frd if tag else None, pnow, capture_ts=pcapture)
+                tag_body_frd, tag_projected = self._project_to_now(tag_body_frd if tag else None, capture_ts)
+                qr_body_frd, qr_projected = self._project_to_now(qr_body_frd, capture_ts)
+                tracked = self.tag_tracker.update(tag_body_frd, pnow, capture_ts=pnow if tag_projected else pcapture)
                 if tag:
                     self.tag = now
                     self.target_offset = target_offset
@@ -482,7 +529,7 @@ class Mission:
                     self.tag_body_frd = tracked["pos_frd"] if tracked else None
                     self.rover_vel_frd = tracked["vel_frd"] if tracked else (0.0, 0.0, 0.0)
                 qr_active = bool(qr and (tag or self.phase in ("following", "align", "descend", "landing_native")))
-                tracked_qr = self.qr_tracker.update(qr_body_frd if qr_active else None, pnow, capture_ts=pcapture)
+                tracked_qr = self.qr_tracker.update(qr_body_frd if qr_active else None, pnow, capture_ts=pnow if qr_projected else pcapture)
                 if qr_active:
                     self.qr = now
                     if target_offset is not None and not tag:
@@ -503,13 +550,13 @@ class Mission:
             meas_xy = None
             if not frozen:
                 if self.phase in ("align", "descend"):
-                    if qr_active and qr_body_frd is not None:
-                        meas_xy = (float(qr_body_frd[0]), float(qr_body_frd[1]))
-                elif qr_active and qr_body_frd is not None:
-                    meas_xy = (float(qr_body_frd[0]), float(qr_body_frd[1]))
-                elif tag and tag_body_frd is not None:
+                    if qr_active and raw_qr_frd is not None:
+                        meas_xy = (float(raw_qr_frd[0]), float(raw_qr_frd[1]))
+                elif qr_active and raw_qr_frd is not None:
+                    meas_xy = (float(raw_qr_frd[0]), float(raw_qr_frd[1]))
+                elif tag and raw_tag_frd is not None:
                     off = self.qr_tag_offsets.get(active_tag_id, (0.0, 0.0))
-                    meas_xy = (float(tag_body_frd[0]) + off[0], float(tag_body_frd[1]) + off[1])
+                    meas_xy = (float(raw_tag_frd[0]) + off[0], float(raw_tag_frd[1]) + off[1])
             gimbal_slewing = (
                 self.last_gimbal_move_ts is not None
                 and 0.0 <= (now - self.last_gimbal_move_ts) < 0.7
@@ -534,6 +581,7 @@ class Mission:
                         skip_outlier = True
                 if not skip_outlier:
                     self.rover_ned_hist.append((t_meas, rn, re))
+                    self.last_rover_ned = (now, rn, re)
                 ref = None
                 for entry in self.rover_ned_hist:
                     if t_meas - entry[0] >= 1.5:
@@ -812,6 +860,8 @@ class Mission:
             return
 
         if self.phase == "searching":
+            if self.reacquire_deadline is not None and not gates["rover_tag"]:
+                self._sweep_gimbal_for_lost_tag()
             if gates["rover_tag"]:
                 self.align_retries = 0
                 note = "onboard velocity follow active" if self.control_owner == "companion_onboard" else "observation only"
@@ -1035,20 +1085,25 @@ class Mission:
                 return (0.0, 0.0, 0.0, 0.0)
             if self.control_owner != "companion_onboard":
                 return None
+            if self.phase == "searching" and self.reacquire_deadline is not None:
+                vx, vy = self._recover_toward_last_rover()
+                return (vx, vy, 0.0, 0.0)
             if self.phase in ("searching", "landing_review"):
                 return (0.0, 0.0, 0.0, 0.0)
             if self.phase == "following":
                 if not gates["rover_tag"]:
                     return None
                 if self.tag_body_frd is None and self.target_offset is None:
-                    return (0.0, 0.0, 0.0, 0.0)
+                    self._sweep_gimbal_for_lost_tag()
+                    vx, vy = self._recover_toward_last_rover()
+                    return (vx, vy, 0.0, 0.0)
                 if self.tag_body_frd is not None:
                     tf, _, td = self.tag_body_frd
                     if td > 0.5:
                         desired_pitch = -90.0 if tf <= 0.1 else -math.degrees(math.atan2(td, tf))
-                        desired_pitch = max(-90.0, min(-45.0, round(desired_pitch, 1)))
-                        if abs(desired_pitch - self.gimbal_pitch_deg) >= 4.0:
-                            self.requested_gimbal_pitch_deg = desired_pitch
+                        desired_pitch = max(-90.0, min(-45.0, round(desired_pitch / 10.0) * 10.0))
+                        if abs(desired_pitch - self.gimbal_pitch_deg) >= 10.0:
+                            self._request_pitch(desired_pitch)
                 vx, vy = self._compute_xy_velocity(self.tag_body_frd, use_feedforward=True)
                 agl = self._current_agl_m()
                 if agl is not None and agl < self.min_follow_alt_m:

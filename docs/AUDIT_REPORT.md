@@ -16,6 +16,7 @@ Original findings are kept below. Nothing here has been run on hardware; verific
 - Calibration matrix is scaled to the real frame size (`detect_width`, resized streams).
 - `camera_latency_s` compensation, `min_camera_fps` preflight gate, Pi 3 `detect_width`, zoom disabled by default.
 - Descent on image offset alone (e.g. gimbal link lost) now centres laterally but never descends; ENU packets already converted by the Gazebo bridge carry `q_frame: frd_ned` so they are not converted twice; the failure fallback is `POSCTL` only while the GPS-denied source is healthy, else `ALTCTL`; PX4 `auto_launch` is refused until ground AMSL is known.
+- Found by running full PX4 v1.15.4 + Gazebo SITL (WSL2): each camera frame is now paired with the gimbal pitch at its capture time (pitch history, real replies only), and every tag/QR fix is projected from the drone pose at capture time to the current pose, so a 1-2 s old frame no longer drives the drone past the target. Gimbal pitch requests while following are quantised and rate-limited (poses taken mid-slew are wrong). When the tag is lost mid-mission the gimbal sweeps nadir/oblique/wide and the drone creeps back toward the last-seen rover position (a pitch-only gimbal cannot look behind).
 - `sim_time_scale` only adapts in SITL (`adapt_sim_time`); the public default token is refused on a network bind for real flight (only `DALOFT_SIM=1`, set by `launch_all.sh`, exempts SITL).
 
 ## Still open (needs hardware or a decision)
@@ -28,6 +29,8 @@ Original findings are kept below. Nothing here has been run on hardware; verific
 - Each following->searching transition restarts the re-acquire window, so a tag flickering about every 5 s keeps the drone hovering instead of handing back.
 - PX4 `optical_flow_range` gate listens for `OPTICAL_FLOW` (#100); PX4 may only publish `OPTICAL_FLOW_RAD` (#106).
 - **TRD altitude of 100-120 m:** a 0.5 m tag at 1080p / 81 deg HFOV is ~6 px at 100 m and will not be detected. Roughly 1.8-2.2 m tags (or a real zoom path) are needed at that range, and VIO at that height needs a suitable global-shutter camera + synced IMU.
+- **Full SITL does not complete a mission yet.** On WSL2 the sim video lags ground truth by about 1.6 s (software rendering + x264 + RTSP; set as `camera_latency_s` in the SITL configs). `main` fails `stationary_rover` at ~35 s; this branch holds over the rover but still loses the tag in the circling run when it passes under an oblique-pitched gimbal. Next fix: pick gimbal pitch from the predicted (latency-compensated) target direction instead of the last measured one.
+- **`stationary_rover` / `moving_rover` E2E scenarios cannot reach `align`/`descend`:** the rover deck has only an AprilTag; the QR pad is a fixed ground model at (-1.5, 6.32) that only the circling rover passes over. Put a QR on the deck or move the pad under the rover for those scenarios.
 - Kite H7 behaviour is unknown; validate on the CUAV X7 Plus first.
 
 ---

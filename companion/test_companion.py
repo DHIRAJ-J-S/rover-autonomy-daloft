@@ -895,6 +895,40 @@ class AuditFixTests(unittest.TestCase):
         ok, msg = m.action("auto_launch")
         self.assertFalse(ok)
 
+    def test_lost_tag_recovery_heads_back_toward_last_rover_fix(self):
+        t = [100.0]
+        m = Mission("live", "px4", clock=lambda: t[0], control_mode="flight")
+        m.update_position(alt_m=5.0, x_n=12.0, y_e=0.0); m.yaw_deg = 0.0
+        m.last_rover_ned = (t[0], 10.0, 0.0)  # rover was 2 m behind (north is forward at yaw 0)
+        vx, vy = m._recover_toward_last_rover()
+        self.assertLess(vx, 0.0)
+        self.assertAlmostEqual(vy, 0.0, places=2)
+        t[0] += 20.0  # fix too old: stay put
+        m.update_position(alt_m=5.0, x_n=12.0, y_e=0.0); m.yaw_deg = 0.0
+        self.assertEqual(m._recover_toward_last_rover(), (0.0, 0.0))
+
+    def test_gimbal_pitch_is_interpolated_at_frame_capture_time(self):
+        from inputs import pitch_at
+
+        hist = [(10.0, -45.0), (10.4, -85.0)]
+        self.assertEqual(pitch_at([], 5.0, -45.0), -45.0)
+        self.assertAlmostEqual(pitch_at(hist, 10.2, 0.0), -65.0)
+        self.assertEqual(pitch_at(hist, 9.0, 0.0), -45.0)  # older than history
+        self.assertEqual(pitch_at(hist, 11.0, 0.0), -85.0)  # newer than history
+
+    def test_old_fix_is_projected_to_the_current_drone_pose(self):
+        now = [100.0]
+        m = Mission("live", "px4", clock=lambda: now[0], control_mode="flight")
+        m.yaw_deg = 0.0
+        m.update_position(alt_m=5.0, x_n=0.0, y_e=0.0)
+        now[0] = 101.5
+        m.update_position(alt_m=5.0, x_n=2.0, y_e=0.0)  # flew 2 m north since the frame was captured
+        fix, projected = m._project_to_now((5.0, 0.5, 4.0), capture_ts=100.0)
+        self.assertTrue(projected)
+        self.assertAlmostEqual(fix[0], 3.0, places=2)
+        self.assertAlmostEqual(fix[1], 0.5, places=2)
+        self.assertEqual(m._project_to_now((5.0, 0.0, 4.0), capture_ts=90.0)[1], False)  # no pose that old
+
     def test_already_converted_quaternion_is_not_converted_twice(self):
         bridge = ExternalNavBridge()
         q = [0.7071067811865476, 0.0, 0.0, 0.7071067811865476]
