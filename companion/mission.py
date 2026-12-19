@@ -9,6 +9,8 @@ from tracker import TargetVelocityTracker, VelocityPIDController
 
 AUTONOMOUS_MODES = {"px4": "OFFBOARD", "ardupilot": "GUIDED"}
 FALLBACK_MODES = {"px4": "POSCTL", "ardupilot": "LOITER"}
+# Position-hold modes need a horizontal position source; without GPS fall back to altitude hold only
+FALLBACK_MODES_NO_GPS = {"px4": "ALTCTL", "ardupilot": "ALT_HOLD"}
 NATIVE_LAND_MODES = {"px4": "AUTO.LAND", "ardupilot": "LAND"}
 LANDED_STATE_NAMES = {0: "unknown", 1: "on_ground", 2: "in_air", 3: "takeoff", 4: "landing"}
 MAV_STATE_NAMES = {
@@ -49,6 +51,10 @@ class Mission:
         allow_disarmed_bench_takeover=True,
         allow_auto_takeoff=False,
         allow_auto_landing=False,
+        precision_landing=False,
+        reacquire_timeout_s=6.0,
+        min_camera_fps=5.0,
+        adapt_sim_time=False,
     ):
         if control_mode not in ("observe", "flight"):
             raise ValueError("control_mode must be 'observe' or 'flight'")
@@ -78,6 +84,14 @@ class Mission:
         self.allow_disarmed_bench_takeover = bool(allow_disarmed_bench_takeover)
         self.allow_auto_takeoff = bool(allow_auto_takeoff)
         self.allow_auto_landing = bool(allow_auto_landing)
+        # PX4 plain AUTO.LAND ignores LANDING_TARGET; AUTO.PRECLAND needs the PLD_* params set
+        self.land_mode = "AUTO.PRECLAND" if (stack == "px4" and precision_landing) else NATIVE_LAND_MODES[stack]
+        self.reacquire_timeout_s = float(reacquire_timeout_s)
+        self.min_camera_fps = float(min_camera_fps)
+        # only Gazebo/SITL runs below real time; on real hardware the clock must stay at 1.0
+        self.adapt_sim_time = bool(adapt_sim_time)
+        self.reacquire_deadline = None
+        self.ground_amsl_m = None
 
         self.lock = Lock()
         self.preview = None
@@ -172,6 +186,16 @@ class Mission:
         self.last_mode_dispatch_ts = None
         self.guidance_epoch = 0
 
+    def _fallback_mode(self):
+        # POSCTL/LOITER are refused by the FC without a horizontal position source, so use
+        # altitude-hold unless the GPS-denied source is healthy right now
+        has_position = self.nav_mode == "gnss" or self._gates()["ekf_gnss"]
+        return (FALLBACK_MODES if has_position else FALLBACK_MODES_NO_GPS)[self.stack]
+
+    def update_ground_amsl(self, amsl_m):
+        with self.lock:
+            self.ground_amsl_m = float(amsl_m)
+
     def _add_event(self, message):
         self.events.append({
             "time": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
@@ -185,6 +209,10 @@ class Mission:
                 self.xy_pid.reset()
                 self.rover_vel_ned = (0.0, 0.0)
                 self.rover_ned_hist.clear()
+            if phase == "searching" and self.phase in ("following", "align", "descend", "landing_review"):
+                self.reacquire_deadline = self.clock() + self.reacquire_timeout_s
+            elif phase != "searching":
+                self.reacquire_deadline = None
             self.phase, self.reason = phase, reason
             self.phase_enter_ts = self.clock()
             self._add_event(f"{phase}: {reason}")
@@ -256,7 +284,7 @@ class Mission:
             self.groundspeed_mps = round(math.hypot(float(vx), float(vy)), 2)
             self.vz_mps = round(float(vz), 2)
             self.position_ts = now
-            if fc_time_s is not None:
+            if fc_time_s is not None and self.adapt_sim_time:
                 ft = float(fc_time_s)
                 if self.fc_time_s is None or self.fc_time_wall_ts is None or ft < self.fc_time_s:
                     self.fc_time_s = ft
@@ -639,6 +667,8 @@ class Mission:
             failures.append(f"Obstacle closer than {self.obstacle_stop_m:.1f}m safety radius")
         if not gates["camera"]:
             failures.append(self.camera_error or "Camera frames missing or stale")
+        elif 0.0 < self.camera_fps < self.min_camera_fps:
+            failures.append(f"Vision frame rate {self.camera_fps:.1f} Hz below {self.min_camera_fps:.1f} Hz (lower detect_width / raise quad_decimate)")
         return failures
 
     def _latch_manual(self, reason, request_fallback=False):
@@ -649,7 +679,7 @@ class Mission:
         self.pending_fc_command = None
         self.mode_request_dispatched = False
         if request_fallback and self.control_mode == "flight" and was_onboard:
-            self.pending_mode_request = ("manual", FALLBACK_MODES[self.stack])
+            self.pending_mode_request = ("manual", self._fallback_mode())
         else:
             self.pending_mode_request = None
         self._transition("manual_takeover", reason)
@@ -786,6 +816,11 @@ class Mission:
                 self.align_retries = 0
                 note = "onboard velocity follow active" if self.control_owner == "companion_onboard" else "observation only"
                 self._transition("following", f"Designated rover detected; {note}")
+            elif self.reacquire_deadline is not None and self.clock() > self.reacquire_deadline:
+                if self.control_owner == "companion_onboard":
+                    self._latch_manual("Rover marker not re-acquired in time; handing back to pilot", request_fallback=True)
+                else:
+                    self._transition("aborted", "Rover marker not re-acquired in time")
             return
 
         if self.phase == "following":
@@ -802,11 +837,7 @@ class Mission:
                         self._transition("landing_review", "Deck QR observed; moving-deck landing remains locked")
                     return
             if not gates["rover_tag"]:
-                if self.control_owner == "companion_onboard":
-                    self._latch_manual("Designated rover marker lost; halting setpoints", request_fallback=True)
-                else:
-                    self._transition("aborted", "Designated rover marker lost")
-                return
+                self._transition("searching", "Designated rover marker lost; holding and re-acquiring")
             return
 
         if self.phase == "landing_review":
@@ -849,10 +880,10 @@ class Mission:
             if agl is not None and agl <= self.commit_height_m:
                 # One-way handoff to FC native LAND at/below commit height; stop all setpoints
                 self.control_owner = "pilot_fc"
-                self.pending_mode_request = ("land", NATIVE_LAND_MODES[self.stack])
+                self.pending_mode_request = ("land", self.land_mode)
                 self._transition(
                     "landing_native",
-                    f"Reached commit height ({agl:.2f}m <= {self.commit_height_m:.2f}m); handed off to FC {NATIVE_LAND_MODES[self.stack]}",
+                    f"Reached commit height ({agl:.2f}m <= {self.commit_height_m:.2f}m); handed off to FC {self.land_mode}",
                 )
                 return
             if not gates["rover_qr"]:
@@ -935,8 +966,11 @@ class Mission:
             return round(vx, 3), round(vy, 3)
         if self.target_offset is not None:
             dx, dy = self.target_offset
-            vx = max(-self.max_follow_speed_mps, min(self.max_follow_speed_mps, -float(dy) * self.max_follow_speed_mps))
-            vy = max(-self.max_follow_speed_mps, min(self.max_follow_speed_mps, float(dx) * self.max_follow_speed_mps))
+            agl = self._current_agl_m()
+            # offset spans ~0.85*agl on the ground, so speed ~0.12*agl keeps loop gain constant (~0.14 /s)
+            lim = min(self.max_follow_speed_mps, max(0.2, 0.12 * agl) if agl is not None else 0.4)
+            vx = max(-lim, min(lim, -float(dy) * lim))
+            vy = max(-lim, min(lim, float(dx) * lim))
             return round(vx, 3), round(vy, 3)
         return 0.0, 0.0
 
@@ -1006,6 +1040,8 @@ class Mission:
             if self.phase == "following":
                 if not gates["rover_tag"]:
                     return None
+                if self.tag_body_frd is None and self.target_offset is None:
+                    return (0.0, 0.0, 0.0, 0.0)
                 if self.tag_body_frd is not None:
                     tf, _, td = self.tag_body_frd
                     if td > 0.5:
@@ -1050,7 +1086,7 @@ class Mission:
                         self.requested_gimbal_pitch_deg = desired_pitch
                     vx, vy = self._compute_xy_velocity(self.qr_body_frd, gain=0.6, use_feedforward=True, ff_source="qr")
                     return (vx, vy, 0.0, 0.0)
-                if self.tag_body_frd is not None and self.active_tag_id not in (None, 0):
+                if self.tag_body_frd is not None and self.active_tag_id in self.qr_tag_offsets:
                     off = self.qr_tag_offsets.get(self.active_tag_id, (0.0, 0.0))
                     est_qr = (
                         self.tag_body_frd[0] + off[0],
@@ -1086,7 +1122,7 @@ class Mission:
                     else:
                         vz_scale = (vz_zero_err - lat_err) / max(0.05, vz_zero_err - 0.25)
                     return (vx, vy, round(self.max_descent_speed_mps * vz_scale, 3), 0.0)
-                if self.tag_body_frd is not None and self.active_tag_id not in (None, 0):
+                if self.tag_body_frd is not None and self.active_tag_id in self.qr_tag_offsets:
                     off = self.qr_tag_offsets.get(self.active_tag_id, (0.0, 0.0))
                     est_qr = (
                         self.tag_body_frd[0] + off[0],
@@ -1098,8 +1134,9 @@ class Mission:
                     vz = round(self.max_descent_speed_mps * 0.6, 3) if (agl is not None and agl <= 1.2 and math.hypot(est_qr[0], est_qr[1]) <= 0.35) else 0.0
                     return (vx, vy, vz, 0.0)
                 if self.target_offset is not None:
+                    # no metric pose means no approach-cone check: centre laterally but never descend
                     vx, vy = self._compute_xy_velocity(None, gain=0.6, use_feedforward=False)
-                    return (vx, vy, round(self.max_descent_speed_mps, 3), 0.0)
+                    return (vx, vy, 0.0, 0.0)
                 vx, vy = self._rover_ff_frd(0.75)
                 return (vx, vy, 0.0, 0.0)
             return None
@@ -1111,7 +1148,7 @@ class Mission:
                 if self.control_owner in ("companion_priming", "companion_onboard"):
                     self.authority_latched_out = True
                     self.control_owner = "latched_manual"
-                    self.pending_mode_request = ("manual", FALLBACK_MODES[self.stack])
+                    self.pending_mode_request = ("manual", self._fallback_mode())
                 self.engage_requested_ts = None
                 self.pending_fc_command = None
                 self.mode_request_dispatched = False
@@ -1120,7 +1157,7 @@ class Mission:
 
             if action == "manual_takeover":
                 self._latch_manual(
-                    f"Operator triggered offboard manual takeover ({FALLBACK_MODES[self.stack]}); companion latched out",
+                    f"Operator triggered offboard manual takeover ({self._fallback_mode()}); companion latched out",
                     request_fallback=True,
                 )
                 return True, self.reason
@@ -1148,6 +1185,8 @@ class Mission:
                     return False, "Preflight blocked: " + "; ".join(failures)
                 if self.fc[2] is True:
                     return False, "Auto launch requires disarmed vehicle on ground (use Onboard Takeover if already hovering)"
+                if self.stack == "px4" and self.ground_amsl_m is None:
+                    return False, "Ground AMSL unknown (no GLOBAL_POSITION_INT): PX4 would climb only to MIS_TAKEOFF_ALT; take off manually and use Onboard Takeover"
                 if self.phase not in {"idle", "aborted", "landed"}:
                     return False, f"Cannot auto launch from phase '{self.phase}'"
                 self.tag = self.qr = None
@@ -1237,7 +1276,7 @@ class Mission:
                         vz = 0.0
                     else:
                         vx, vy = self._compute_xy_velocity(None, gain=0.6, use_feedforward=False, use_pid=False)
-                        vz = round(self.max_descent_speed_mps, 3)
+                        vz = 0.0
                     sp = {"vx": vx, "vy": vy, "vz": vz, "active": True}
                 else:
                     active = self.phase == "ready_to_engage" or self.control_owner == "companion_onboard"
