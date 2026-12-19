@@ -1100,10 +1100,12 @@ class Mission:
                 if self.tag_body_frd is not None:
                     tf, _, td = self.tag_body_frd
                     if td > 0.5:
+                        # aim where the tag will be by the time the gimbal has moved (~0.6 s), not where it was
+                        tf += max(-1.0, min(1.0, self.rover_vel_frd[0] * 0.6))
                         desired_pitch = -90.0 if tf <= 0.1 else -math.degrees(math.atan2(td, tf))
-                        desired_pitch = max(-90.0, min(-45.0, round(desired_pitch / 10.0) * 10.0))
-                        if abs(desired_pitch - self.gimbal_pitch_deg) >= 10.0:
-                            self._request_pitch(desired_pitch)
+                        desired_pitch = max(-90.0, min(-45.0, round(desired_pitch / 5.0) * 5.0))
+                        if abs(desired_pitch - self.gimbal_pitch_deg) >= 5.0:
+                            self._request_pitch(desired_pitch, min_interval=0.5)
                 vx, vy = self._compute_xy_velocity(self.tag_body_frd, use_feedforward=True)
                 agl = self._current_agl_m()
                 if agl is not None and agl < self.min_follow_alt_m:

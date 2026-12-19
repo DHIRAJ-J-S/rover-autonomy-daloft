@@ -3,7 +3,7 @@
 ## Now (no hardware needed)
 
 - [ ] **Ask the company what it wants for GPS-denied position** (Dhiraj, 2026-12-19) - the biggest open question; everything GPS-denied depends on it. Ask: which VIO source or camera is planned (global-shutter camera plus IMU, flow sensor plus rangefinder, or something else), and is 100-120 m a firm requirement?
-- [ ] **Finish the PX4 SITL mission run** (Dhiraj, 2026-12-19) - PX4 v1.15.4 builds and runs in WSL (`~/PX4-Autopilot`, `~/daloft-venv`). Remaining: (1) choose gimbal pitch from the latency-compensated predicted target direction (circling run still loses the tag when the rover passes under the drone); (2) `stationary_rover` / linear scenarios need a QR on the deck or the pad moved under the rover; (3) re-measure sim video latency (about 1.6 s on this PC) and keep `camera_latency_s` in step.
+- [ ] **Fix the E2E scenarios that cannot land** (Dhiraj, 2026-12-19) - the circling mission (GNSS and GPS-denied with wind) now completes in PX4 SITL. `stationary_rover`, `moving_rover_0.5mps` and `gps_denied_wind_moving_rover` in `verify_e2e_mission.py` still time out because the QR pad is fixed at (-1.5, 6.32) and the rover never passes over it; put a QR on the deck or move the pad under the rover. Re-measure the sim video latency (about 1.6 s on this PC) and keep `camera_latency_s` in step.
 
 ## Next: props off, on the bench
 
