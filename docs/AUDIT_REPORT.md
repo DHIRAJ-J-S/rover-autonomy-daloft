@@ -42,7 +42,9 @@ I could not install `pupil-apriltags`, so the detector itself was not exercised.
 relative position with no tilt, UAV yaw always 0, no gimbal error and only 60 ms latency. It proves the
 state machine is consistent, not that the real vision-to-velocity chain is correct.
 
-## A. Most likely causes of "detects the tag, then drifts" (fix/verify first)
+## A. Likely sources of position/heading error in GPS-denied tag following (fix/verify first)
+
+> Found by code review. Drift was reported on a different project, not observed on this code; these are the places where this stack could produce the same class of error.
 
 | # | Issue | Where | Why it matters |
 |---|---|---|---|
